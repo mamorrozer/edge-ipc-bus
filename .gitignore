@@ -1,0 +1,11 @@
+build/
+build-*/
+cmake-build-*/
+*.sock
+*.tmp
+*.o
+*.a
+*.so
+.DS_Store
+.vscode/
+.idea/
