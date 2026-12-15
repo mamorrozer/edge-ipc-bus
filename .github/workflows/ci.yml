@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  permissions-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify shell scripts are executable
+        run: |
+          for f in scripts/*.sh; do
+            test -x "$f" || { echo "Missing +x on $f"; exit 1; }
+          done
+
+  build-and-test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ g++, clang++ ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+      - name: Configure & Build Release (-Werror)
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release -j$(nproc)
+      - name: Run CTest
+        run: ctest --test-dir build-release --output-on-failure --timeout 30
+      - name: Run Demo Pipeline
+        run: ./build-release/demo_pipeline
+      - name: Run Multi-Process Chaos Suite
+        run: ./build-release/chaos_suite --bin-dir ./build-release
+      - name: Run Quick Benchmark Smoke
+        run: ./build-release/bench_ipc --bin-dir ./build-release --quick
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake
+      - name: Run ASan + UBSan & TSan
+        run: ./scripts/run_sanitizers.sh all

@@ -118,6 +118,15 @@ target_link_libraries(edge-ipc-ctl PRIVATE edge_broker)
 add_executable(demo_pipeline apps/demo_pipeline.cpp)
 target_link_libraries(demo_pipeline PRIVATE edge_broker)
 
+add_executable(chaos_worker tests/chaos/chaos_worker.cpp)
+target_link_libraries(chaos_worker PRIVATE edge_broker)
+
+add_executable(chaos_suite tests/chaos/chaos_suite.cpp)
+target_link_libraries(chaos_suite PRIVATE edge_broker)
+
+add_executable(bench_ipc benchmarks/bench_ipc.cpp)
+target_link_libraries(bench_ipc PRIVATE edge_broker)
+
 if(EDGE_IPC_BUILD_TESTS)
     enable_testing()
 
