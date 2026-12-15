@@ -97,7 +97,7 @@ Result<std::shared_ptr<ShmPool>> ShmPool::create(const std::string& name,
     auto* metas = reinterpret_cast<SlotMeta*>(base + header_bytes);
     auto* slab = base + header_bytes + meta_bytes;
 
-    hdr->magic = kMagic;
+    hdr->magic = 0;
     hdr->version = kVersion;
     hdr->slot_count = slot_count;
     hdr->slot_size = aligned_slot_size;
@@ -115,7 +115,7 @@ Result<std::shared_ptr<ShmPool>> ShmPool::create(const std::string& name,
         metas[i].payload_crc32.store(0, std::memory_order_relaxed);
         metas[i].reserved = 0;
     }
-    std::atomic_thread_fence(std::memory_order_release);
+    __atomic_store_n(&hdr->magic, kMagic, __ATOMIC_RELEASE);
 
     return std::shared_ptr<ShmPool>(new ShmPool(
         std::move(region), hdr, metas, slab, slot_count, aligned_slot_size, hdr->default_lease_ns));
@@ -133,12 +133,12 @@ Result<std::shared_ptr<ShmPool>> ShmPool::attach(UniqueFd fd) {
 
     auto* base = static_cast<uint8_t*>(region->data());
     auto* hdr = reinterpret_cast<ShmPoolHeader*>(base);
-    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t magic = __atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE);
 
     const uint32_t sc = hdr->slot_count;
     const uint32_t ss = hdr->slot_size;
     const int64_t def_lease = hdr->default_lease_ns > 0 ? hdr->default_lease_ns : 5000000000LL;
-    if (hdr->magic != kMagic || hdr->version != kVersion || sc == 0 || ss == 0) {
+    if (magic != kMagic || hdr->version != kVersion || sc == 0 || ss == 0) {
         return Status::error(ErrorCode::kProtocolError, "invalid shm pool header");
     }
 

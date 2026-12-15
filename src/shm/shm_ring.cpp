@@ -36,8 +36,7 @@ ShmRingView ShmRingView::init(void* mem, uint32_t capacity) noexcept {
         cells[i].lease_deadline_ns.store(0, std::memory_order_relaxed);
         cells[i].value = 0;
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    hdr->magic = kMagic;
+    __atomic_store_n(&hdr->magic, kMagic, __ATOMIC_RELEASE);
     return ShmRingView(hdr, cells);
 }
 
@@ -46,8 +45,7 @@ ShmRingView ShmRingView::attach(void* mem) noexcept {
         return ShmRingView(nullptr, nullptr);
     }
     auto* hdr = static_cast<Header*>(mem);
-    const uint32_t magic = hdr->magic;
-    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t magic = __atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE);
     if (magic != kMagic || !is_power_of_two(hdr->capacity) ||
         hdr->mask != hdr->capacity - 1) {
         return ShmRingView(nullptr, nullptr);
