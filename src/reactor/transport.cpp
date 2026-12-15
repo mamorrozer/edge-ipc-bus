@@ -53,7 +53,11 @@ Connection::Connection(EventLoop* loop, UniqueFd fd, bool is_uds, ConnectionOpti
       is_uds_(is_uds),
       opts_(opts),
       read_buf_(8192, opts.read_buffer_max),
-      decoder_(opts.max_payload_size) {}
+      decoder_(opts.max_payload_size) {
+    if (fd_.valid()) {
+        set_nonblocking_cloexec(fd_.get());
+    }
+}
 
 Connection::~Connection() {
     if (!closed_ && loop_ && fd_.valid()) {

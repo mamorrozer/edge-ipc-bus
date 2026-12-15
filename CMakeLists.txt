@@ -79,6 +79,20 @@ target_link_libraries(edge_reactor PUBLIC
     edge_common
 )
 
+# ---- Shared Memory library (libedge_shm) ----
+add_library(edge_shm STATIC
+    src/shm/memfd_region.cpp
+    src/shm/shm_ring.cpp
+    src/shm/shm_pool.cpp
+)
+target_include_directories(edge_shm PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(edge_shm PUBLIC
+    edge_common
+    rt
+)
+
 if(EDGE_IPC_BUILD_TESTS)
     enable_testing()
 
@@ -91,4 +105,14 @@ if(EDGE_IPC_BUILD_TESTS)
     target_link_libraries(test_reactor PRIVATE edge_reactor)
     add_test(NAME test_reactor COMMAND test_reactor)
     set_tests_properties(test_reactor PROPERTIES LABELS "unit;tsan_safe")
+
+    add_executable(test_shm tests/test_shm.cpp)
+    target_link_libraries(test_shm PRIVATE edge_shm)
+    add_test(NAME test_shm COMMAND test_shm)
+    set_tests_properties(test_shm PROPERTIES LABELS "unit;tsan_safe")
+
+    add_executable(test_shm_multiprocess tests/test_shm_multiprocess.cpp)
+    target_link_libraries(test_shm_multiprocess PRIVATE edge_shm edge_reactor)
+    add_test(NAME test_shm_multiprocess COMMAND test_shm_multiprocess)
+    set_tests_properties(test_shm_multiprocess PROPERTIES LABELS "multiprocess")
 endif()
