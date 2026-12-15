@@ -120,6 +120,9 @@ public:
     /// Releases a read lease; returns slot to FREE when ref_count reaches 0.
     void release_read(ReadLease& lease);
 
+    /// Increments `count` references (used by broker for multi-subscriber fan-out).
+    bool add_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count);
+
     /// Directly decrements `count` references (e.g. when a subscriber disconnects before reading).
     void drop_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count = 1);
 

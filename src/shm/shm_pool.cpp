@@ -284,6 +284,21 @@ void ShmPool::release_read(ReadLease& lease) {
     lease.active = false;
 }
 
+bool ShmPool::add_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count) {
+    if (slot_idx >= header_->slot_count || count == 0) return false;
+    SlotMeta& m = metas_[slot_idx];
+    if (m.generation.load(std::memory_order_acquire) != expected_gen) {
+        return false;
+    }
+    const uint32_t st = m.state.load(std::memory_order_acquire);
+    if (st != static_cast<uint32_t>(SlotState::kReady) &&
+        st != static_cast<uint32_t>(SlotState::kReading)) {
+        return false;
+    }
+    m.ref_count.fetch_add(count, std::memory_order_acq_rel);
+    return true;
+}
+
 void ShmPool::drop_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count) {
     if (slot_idx >= header_->slot_count || count == 0) return;
     SlotMeta& m = metas_[slot_idx];
