@@ -21,6 +21,7 @@ enum class SlotState : uint32_t {
     kReady = 2,
     kReading = 3,
     kReclaiming = 4,
+    kCommitting = 5,
 };
 
 struct alignas(64) ShmPoolHeader {
@@ -35,8 +36,7 @@ struct alignas(64) ShmPoolHeader {
 };
 
 struct alignas(64) SlotMeta {
-    std::atomic<uint32_t> state;
-    std::atomic<uint32_t> generation;
+    std::atomic<uint64_t> state_gen;  // high 32: generation, low 32: SlotState
     std::atomic<int32_t> owner_pid;
     std::atomic<int64_t> lease_deadline_ns;
     std::atomic<uint32_t> ref_count;
@@ -86,8 +86,8 @@ public:
     static Result<std::shared_ptr<ShmPool>> attach(UniqueFd fd);
 
     int fd() const noexcept { return region_->fd(); }
-    uint32_t slot_count() const noexcept { return header_->slot_count; }
-    uint32_t slot_size() const noexcept { return header_->slot_size; }
+    uint32_t slot_count() const noexcept { return slot_count_; }
+    uint32_t slot_size() const noexcept { return slot_size_; }
     size_t region_bytes() const noexcept { return region_->size(); }
 
     uint64_t total_allocs() const noexcept {
@@ -138,7 +138,10 @@ private:
     ShmPool(std::unique_ptr<MemfdRegion> region,
             ShmPoolHeader* header,
             SlotMeta* metas,
-            uint8_t* data_slab) noexcept;
+            uint8_t* data_slab,
+            uint32_t slot_count,
+            uint32_t slot_size,
+            int64_t default_lease_ns) noexcept;
 
     uint8_t* slot_ptr(uint32_t idx) noexcept;
     bool try_reclaim_slot(uint32_t idx, int64_t now_ns, int32_t target_pid);
@@ -147,6 +150,9 @@ private:
     ShmPoolHeader* header_{nullptr};
     SlotMeta* metas_{nullptr};
     uint8_t* data_slab_{nullptr};
+    uint32_t slot_count_{0};
+    uint32_t slot_size_{0};
+    int64_t default_lease_ns_{0};
     std::atomic<uint32_t> alloc_cursor_{0};
 };
 

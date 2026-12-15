@@ -138,12 +138,14 @@ private:
     std::unordered_map<std::string, uint64_t> rpc_handlers_;
     std::unordered_map<uint64_t, PendingRpc> pending_rpcs_;
     std::unordered_map<uint64_t, PoolEntry> shm_pools_;
+    std::unordered_map<int, std::shared_ptr<void>> http_conns_;
 
     TopicRouter router_;
     BrokerMetrics metrics_;
 
     TimerId heartbeat_timer_{0};
     TimerId orphan_timer_{0};
+    std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
     bool running_{false};
 };
 

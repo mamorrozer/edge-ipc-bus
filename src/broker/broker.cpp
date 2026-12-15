@@ -18,20 +18,35 @@ struct HttpConn {
     UniqueFd fd;
     std::string req;
     bool closed{false};
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::unordered_map<int, std::shared_ptr<void>>* http_conns{nullptr};
+    const BrokerMetrics* metrics{nullptr};
 };
 
-void handle_http_io(const std::shared_ptr<HttpConn>& hc,
-                    const BrokerMetrics* metrics) {
+void close_http_conn(const std::shared_ptr<HttpConn>& hc) {
     if (hc->closed) return;
+    hc->closed = true;
+    const int raw = hc->fd.get();
+    if (raw >= 0 && hc->loop) {
+        hc->loop->remove_fd(raw);
+    }
+    hc->fd.reset();
+    if (hc->alive && hc->alive->load(std::memory_order_acquire) && hc->http_conns) {
+        hc->http_conns->erase(raw);
+    }
+}
+
+void handle_http_io(const std::shared_ptr<HttpConn>& hc) {
+    if (hc->closed || !hc->alive || !hc->alive->load(std::memory_order_acquire)) {
+        return;
+    }
     char buf[2048];
     for (;;) {
         ssize_t n = ::recv(hc->fd.get(), buf, sizeof(buf), 0);
         if (n > 0) {
             hc->req.append(buf, static_cast<size_t>(n));
             if (hc->req.size() > 8192) {
-                hc->loop->remove_fd(hc->fd.get());
-                hc->fd.reset();
-                hc->closed = true;
+                close_http_conn(hc);
                 return;
             }
             if (hc->req.find("\r\n\r\n") != std::string::npos) {
@@ -40,7 +55,7 @@ void handle_http_io(const std::shared_ptr<HttpConn>& hc,
                 std::string content_type = "text/plain; version=0.0.4\r\n";
 
                 if (hc->req.rfind("GET /metrics", 0) == 0) {
-                    body = metrics->render_prometheus();
+                    body = hc->metrics->render_prometheus();
                 } else if (hc->req.rfind("GET /healthz", 0) == 0) {
                     content_type = "application/json\r\n";
                     body = "{\"status\":\"ok\"}\n";
@@ -61,19 +76,19 @@ void handle_http_io(const std::shared_ptr<HttpConn>& hc,
                     ssize_t w = ::send(hc->fd.get(), out.data() + off, out.size() - off, MSG_NOSIGNAL);
                     if (w > 0) {
                         off += static_cast<size_t>(w);
+                    } else if (w < 0 && errno == EINTR) {
+                        continue;
                     } else {
                         break;
                     }
                 }
-                hc->loop->remove_fd(hc->fd.get());
-                hc->fd.reset();
-                hc->closed = true;
+                close_http_conn(hc);
                 return;
             }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            hc->loop->remove_fd(hc->fd.get());
-            hc->fd.reset();
-            hc->closed = true;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            close_http_conn(hc);
             return;
         } else {
             break;
@@ -131,6 +146,7 @@ Status Broker::start() {
         orphan_timer_ = loop_->run_every(opts_.orphan_scan_ms, [this]() { on_orphan_scan(); });
     }
 
+    alive_->store(true, std::memory_order_release);
     running_ = true;
     return Status::ok();
 }
@@ -161,9 +177,26 @@ void Broker::stop() {
         metrics_listener_.reset();
     }
 
+    alive_->store(false, std::memory_order_release);
+    auto http_copy = std::move(http_conns_);
+    http_conns_.clear();
+    for (auto& kv : http_copy) {
+        auto hc = std::static_pointer_cast<HttpConn>(kv.second);
+        if (hc && !hc->closed) {
+            hc->closed = true;
+            if (hc->fd.valid()) {
+                loop_->remove_fd(hc->fd.get());
+            }
+            hc->fd.reset();
+        }
+    }
+
     auto peers_copy = peers_;
     for (auto& kv : peers_copy) {
         if (kv.second && kv.second->conn && !kv.second->conn->is_closed()) {
+            kv.second->conn->set_frame_callback(nullptr);
+            kv.second->conn->set_close_callback(nullptr);
+            kv.second->conn->set_low_watermark_callback(nullptr);
             kv.second->conn->close(Status::ok());
         }
     }
@@ -210,20 +243,31 @@ void Broker::on_accept_ipc(UniqueFd fd, bool is_uds) {
 }
 
 void Broker::on_accept_http(UniqueFd fd) {
+    if (!running_ || http_conns_.size() >= 64) {
+        return;
+    }
     auto hc = std::make_shared<HttpConn>();
     hc->loop = loop_;
     hc->fd = std::move(fd);
+    hc->alive = alive_;
+    hc->http_conns = &http_conns_;
+    hc->metrics = &metrics_;
     int raw = hc->fd.get();
-    const BrokerMetrics* m = &metrics_;
-    loop_->add_fd(raw, EPOLLIN | EPOLLRDHUP, [hc, m](uint32_t) {
-        handle_http_io(hc, m);
-    });
+    http_conns_[raw] = hc;
+    if (!loop_->add_fd(raw, EPOLLIN | EPOLLRDHUP, [hc](uint32_t) {
+            handle_http_io(hc);
+        }).is_ok()) {
+        hc->closed = true;
+        hc->fd.reset();
+        http_conns_.erase(raw);
+    }
 }
 
 void Broker::on_frame(uint64_t peer_id, Frame&& frame, UniqueFd attached_fd) {
     auto it = peers_.find(peer_id);
     if (it == peers_.end()) return;
-    PeerState& peer = *it->second;
+    auto peer_sp = it->second;
+    PeerState& peer = *peer_sp;
     peer.last_seen_ns = steady_ns();
 
     switch (frame.header.type) {
@@ -338,7 +382,7 @@ void Broker::on_peer_close(uint64_t peer_id, const Status&) {
         shm_pools_.erase(pool_id);
     }
 
-    peers_.erase(it);
+    peers_.erase(peer_id);
     cleanup_unused_pools();
     metrics_.connected_peers.store(peers_.size(), std::memory_order_relaxed);
     metrics_.active_shm_pools.store(shm_pools_.size(), std::memory_order_relaxed);
@@ -360,7 +404,19 @@ void Broker::handle_hello(PeerState& peer, const Frame& frame) {
         return;
     }
     if (!name.empty()) peer.name = std::move(name);
-    peer.pid = static_cast<int32_t>(pid);
+    if (peer.conn && peer.conn->is_uds()) {
+        struct ucred cred {};
+        socklen_t len = sizeof(cred);
+        if (::getsockopt(peer.conn->fd(), SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
+            cred.pid > 0) {
+            peer.pid = static_cast<int32_t>(cred.pid);
+        } else {
+            peer.pid = static_cast<int32_t>(pid);
+        }
+    } else {
+        // TCP peers cannot claim a local PID for SHM orphan reclamation.
+        peer.pid = 0;
+    }
 
     std::vector<uint8_t> ack;
     write_u64_le(ack, peer.id);
@@ -418,6 +474,11 @@ void Broker::handle_shm_register(PeerState& peer, const Frame& frame, UniqueFd f
         send_error(peer.conn, frame.header.req_id, ErrorCode::kProtocolError, "bad SHM_REGISTER payload");
         return;
     }
+    auto existing = shm_pools_.find(pool_id);
+    if (existing != shm_pools_.end() && existing->second.owner_peer_id != peer.id) {
+        send_error(peer.conn, frame.header.req_id, ErrorCode::kAlreadyExists, "pool_id already registered");
+        return;
+    }
     auto pool_res = ShmPool::attach(std::move(fd));
     if (!pool_res.is_ok()) {
         send_error(peer.conn, frame.header.req_id, pool_res.status().code(), pool_res.status().message());
@@ -449,7 +510,12 @@ void Broker::handle_shm_publish(PeerState& peer, const Frame& frame) {
         send_error(peer.conn, frame.header.req_id, ErrorCode::kNotFound, "unknown shm pool_id");
         return;
     }
-    const PoolEntry& entry = pit->second;
+    PoolEntry entry = pit->second;
+    if (entry.owner_peer_id != peer.id) {
+        send_error(peer.conn, frame.header.req_id, ErrorCode::kInvalidArgument,
+                   "shm pool owned by another peer");
+        return;
+    }
 
     metrics_.messages_published_total.fetch_add(1, std::memory_order_relaxed);
     metrics_.shm_frames_published_total.fetch_add(1, std::memory_order_relaxed);
@@ -495,7 +561,10 @@ void Broker::handle_shm_publish(PeerState& peer, const Frame& frame) {
     }
 
     if (uds_subs.size() > 1) {
-        entry.pool->add_refs(slot_idx, gen, static_cast<uint32_t>(uds_subs.size() - 1));
+        if (!entry.pool->add_refs(slot_idx, gen, static_cast<uint32_t>(uds_subs.size() - 1))) {
+            entry.pool->drop_refs(slot_idx, gen, 1);
+            return;
+        }
     }
 
     for (auto& sub : uds_subs) {
@@ -560,7 +629,7 @@ void Broker::enqueue_pubsub(PeerState& sub, QueuedPubSub msg) {
     }
 
     // SlowConsumerPolicy::kDropOldest
-    if (sub.pubsub_queue.size() >= opts_.max_pending_pubsub) {
+    if (opts_.max_pending_pubsub > 0 && sub.pubsub_queue.size() >= opts_.max_pending_pubsub) {
         QueuedPubSub oldest = std::move(sub.pubsub_queue.front());
         sub.pubsub_queue.pop_front();
         if (oldest.is_shm) {
@@ -572,12 +641,24 @@ void Broker::enqueue_pubsub(PeerState& sub, QueuedPubSub msg) {
         metrics_.messages_dropped_total.fetch_add(1, std::memory_order_relaxed);
         router_.record_drop(oldest.topic, 1);
     }
+    const bool was_empty = sub.pubsub_queue.empty();
     sub.pubsub_queue.push_back(std::move(msg));
+    if (was_empty && !sub.conn->above_high_watermark()) {
+        const uint64_t sub_id = sub.id;
+        auto alive = alive_;
+        loop_->queue_in_loop([this, alive, sub_id]() {
+            if (!alive->load(std::memory_order_acquire)) return;
+            auto it = peers_.find(sub_id);
+            if (it != peers_.end() && !it->second->closing) {
+                flush_pubsub_queue(*it->second);
+            }
+        });
+    }
 }
 
 void Broker::flush_pubsub_queue(PeerState& sub) {
     while (!sub.closing && !sub.pubsub_queue.empty() && !sub.conn->above_high_watermark()) {
-        QueuedPubSub next = std::move(sub.pubsub_queue.front());
+        const QueuedPubSub& next = sub.pubsub_queue.front();
         Status st = sub.conn->send_frame(next.type, next.flags, 0, next.payload);
         if (!st.is_ok()) {
             break;
@@ -592,6 +673,11 @@ void Broker::handle_rpc_register(PeerState& peer, const Frame& frame) {
     std::string method;
     if (!read_str_u16(p, rem, method) || method.empty()) {
         send_error(peer.conn, frame.header.req_id, ErrorCode::kInvalidArgument, "empty rpc method");
+        return;
+    }
+    auto existing = rpc_handlers_.find(method);
+    if (existing != rpc_handlers_.end() && existing->second != peer.id) {
+        send_error(peer.conn, frame.header.req_id, ErrorCode::kAlreadyExists, "rpc method already registered");
         return;
     }
     rpc_handlers_[method] = peer.id;
@@ -660,10 +746,13 @@ void Broker::handle_rpc_req(PeerState& peer, const Frame& frame) {
     hit->second->conn->send_frame(FrameType::kRpcReq, kFlagNone, brid, frame.payload);
 }
 
-void Broker::handle_rpc_resp(PeerState&, const Frame& frame) {
+void Broker::handle_rpc_resp(PeerState& peer, const Frame& frame) {
     auto it = pending_rpcs_.find(frame.header.req_id);
     if (it == pending_rpcs_.end()) {
         return;  // Already timed out or caller gone
+    }
+    if (it->second.handler_peer_id != peer.id) {
+        return;  // Unauthorized responder
     }
     PendingRpc pr = it->second;
     pending_rpcs_.erase(it);

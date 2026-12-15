@@ -233,15 +233,24 @@ void EventLoop::poll_once(int timeout_ms) {
         return;
     }
 
-    dispatching_ = true;
-    for (int i = 0; i < n; ++i) {
-        auto* ch = static_cast<Channel*>(events[i].data.ptr);
-        if (ch && ch->alive && ch->cb) {
-            ch->cb(events[i].events);
+    {
+        struct DispatchGuard {
+            bool& flag;
+            EventLoop* self;
+            ~DispatchGuard() {
+                flag = false;
+                self->cleanup_dead_channels();
+            }
+        } guard{dispatching_, this};
+
+        dispatching_ = true;
+        for (int i = 0; i < n; ++i) {
+            auto* ch = static_cast<Channel*>(events[i].data.ptr);
+            if (ch && ch->alive && ch->cb) {
+                ch->cb(events[i].events);
+            }
         }
     }
-    dispatching_ = false;
-    cleanup_dead_channels();
 
     drain_pending_tasks();
     timer_wheel_.tick(steady_ns());
@@ -250,7 +259,6 @@ void EventLoop::poll_once(int timeout_ms) {
 
 void EventLoop::run() {
     loop_thread_id_.store(std::this_thread::get_id(), std::memory_order_release);
-    stopped_.store(false, std::memory_order_release);
     while (!stopped_.load(std::memory_order_acquire)) {
         poll_once(-1);
     }

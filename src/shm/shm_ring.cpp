@@ -24,7 +24,6 @@ ShmRingView ShmRingView::init(void* mem, uint32_t capacity) noexcept {
     auto* hdr = static_cast<Header*>(mem);
     auto* cells = reinterpret_cast<Cell*>(static_cast<uint8_t*>(mem) + sizeof(Header));
 
-    hdr->magic = kMagic;
     hdr->capacity = capacity;
     hdr->mask = capacity - 1;
     hdr->reserved = 0;
@@ -38,6 +37,7 @@ ShmRingView ShmRingView::init(void* mem, uint32_t capacity) noexcept {
         cells[i].value = 0;
     }
     std::atomic_thread_fence(std::memory_order_release);
+    hdr->magic = kMagic;
     return ShmRingView(hdr, cells);
 }
 
@@ -46,7 +46,10 @@ ShmRingView ShmRingView::attach(void* mem) noexcept {
         return ShmRingView(nullptr, nullptr);
     }
     auto* hdr = static_cast<Header*>(mem);
-    if (hdr->magic != kMagic || !is_power_of_two(hdr->capacity)) {
+    const uint32_t magic = hdr->magic;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (magic != kMagic || !is_power_of_two(hdr->capacity) ||
+        hdr->mask != hdr->capacity - 1) {
         return ShmRingView(nullptr, nullptr);
     }
     auto* cells = reinterpret_cast<Cell*>(static_cast<uint8_t*>(mem) + sizeof(Header));
@@ -68,13 +71,15 @@ bool ShmRingView::try_enqueue(uint64_t value, int64_t lease_ms) noexcept {
             if (hdr_->enqueue_pos.compare_exchange_weak(
                     pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
                 const int32_t self_pid = static_cast<int32_t>(::getpid());
-                const int64_t deadline =
-                    lease_ms > 0 ? (steady_ns() + lease_ms * 1000000LL) : 0;
+                const int64_t eff_lease = lease_ms > 0 ? lease_ms : 5000;
+                const int64_t deadline = steady_ns() + eff_lease * 1000000LL;
                 cell.writer_pid.store(self_pid, std::memory_order_relaxed);
                 cell.lease_deadline_ns.store(deadline, std::memory_order_relaxed);
                 cell.value = value;
-                cell.seq.store(pos + 1, std::memory_order_release);
-                return true;
+                uint64_t expected_seq = pos;
+                return cell.seq.compare_exchange_strong(
+                    expected_seq, pos + 1,
+                    std::memory_order_release, std::memory_order_relaxed);
             }
         } else if (diff < 0) {
             // Ring is full
@@ -118,14 +123,22 @@ bool ShmRingView::try_dequeue(uint64_t& value, size_t* skipped_orphans) noexcept
             const bool expired = (deadline > 0 && steady_ns() > deadline);
             const bool dead = (wpid > 0 && !is_pid_alive(wpid));
             if (dead || expired) {
-                cell.writer_pid.store(0, std::memory_order_relaxed);
-                cell.lease_deadline_ns.store(0, std::memory_order_relaxed);
-                cell.seq.store(pos + cap, std::memory_order_release);
-                hdr_->dequeue_pos.store(pos + 1, std::memory_order_release);
-                if (skipped_orphans) {
-                    ++(*skipped_orphans);
+                uint64_t expected_seq = pos;
+                if (cell.seq.compare_exchange_strong(
+                        expected_seq, pos + cap,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    cell.writer_pid.store(0, std::memory_order_relaxed);
+                    cell.lease_deadline_ns.store(0, std::memory_order_relaxed);
+                    hdr_->dequeue_pos.store(pos + 1, std::memory_order_release);
+                    if (skipped_orphans) {
+                        ++(*skipped_orphans);
+                    }
+                    continue;
                 }
-                continue;
+                if (expected_seq == pos + 1) {
+                    // Slow writer finished publishing just before we skipped it.
+                    continue;
+                }
             }
             return false;  // Writer is still alive and writing
         }

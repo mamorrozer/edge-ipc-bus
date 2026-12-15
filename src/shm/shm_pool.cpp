@@ -2,6 +2,7 @@
 #include "edge_ipc/common/crc32.hpp"
 #include "edge_ipc/common/time.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -9,12 +10,28 @@
 #include <unistd.h>
 
 namespace edge_ipc {
+namespace {
+
+constexpr uint64_t pack_sg(uint32_t gen, SlotState st) noexcept {
+    return (static_cast<uint64_t>(gen) << 32) | static_cast<uint32_t>(st);
+}
+
+constexpr uint32_t sg_gen(uint64_t sg) noexcept {
+    return static_cast<uint32_t>(sg >> 32);
+}
+
+constexpr SlotState sg_state(uint64_t sg) noexcept {
+    return static_cast<SlotState>(static_cast<uint32_t>(sg));
+}
+
+}  // namespace
 
 bool is_pid_alive(int32_t pid) noexcept {
     if (pid <= 0) return false;
+    bool eperm = false;
     if (::kill(static_cast<pid_t>(pid), 0) != 0) {
         if (errno == ESRCH) return false;
-        // EPERM means process exists
+        if (errno == EPERM) eperm = true;
     }
     // Check /proc/<pid>/stat so zombie ('Z') processes waiting for waitpid()
     // are accurately treated as dead.
@@ -22,7 +39,8 @@ bool is_pid_alive(int32_t pid) noexcept {
     std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
     FILE* fp = std::fopen(path, "r");
     if (!fp) {
-        return false;
+        // If EPERM was returned and /proc is inaccessible (e.g. hidepid), treat as alive.
+        return eperm && errno != ENOENT;
     }
     char buf[512];
     const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
@@ -42,11 +60,17 @@ bool is_pid_alive(int32_t pid) noexcept {
 ShmPool::ShmPool(std::unique_ptr<MemfdRegion> region,
                  ShmPoolHeader* header,
                  SlotMeta* metas,
-                 uint8_t* data_slab) noexcept
+                 uint8_t* data_slab,
+                 uint32_t slot_count,
+                 uint32_t slot_size,
+                 int64_t default_lease_ns) noexcept
     : region_(std::move(region)),
       header_(header),
       metas_(metas),
-      data_slab_(data_slab) {}
+      data_slab_(data_slab),
+      slot_count_(slot_count),
+      slot_size_(slot_size),
+      default_lease_ns_(default_lease_ns) {}
 
 Result<std::shared_ptr<ShmPool>> ShmPool::create(const std::string& name,
                                                  uint32_t slot_count,
@@ -83,8 +107,7 @@ Result<std::shared_ptr<ShmPool>> ShmPool::create(const std::string& name,
     hdr->total_reclaimed.store(0, std::memory_order_relaxed);
 
     for (uint32_t i = 0; i < slot_count; ++i) {
-        metas[i].state.store(static_cast<uint32_t>(SlotState::kFree), std::memory_order_relaxed);
-        metas[i].generation.store(1, std::memory_order_relaxed);
+        metas[i].state_gen.store(pack_sg(1, SlotState::kFree), std::memory_order_relaxed);
         metas[i].owner_pid.store(0, std::memory_order_relaxed);
         metas[i].lease_deadline_ns.store(0, std::memory_order_relaxed);
         metas[i].ref_count.store(0, std::memory_order_relaxed);
@@ -94,7 +117,8 @@ Result<std::shared_ptr<ShmPool>> ShmPool::create(const std::string& name,
     }
     std::atomic_thread_fence(std::memory_order_release);
 
-    return std::shared_ptr<ShmPool>(new ShmPool(std::move(region), hdr, metas, slab));
+    return std::shared_ptr<ShmPool>(new ShmPool(
+        std::move(region), hdr, metas, slab, slot_count, aligned_slot_size, hdr->default_lease_ns));
 }
 
 Result<std::shared_ptr<ShmPool>> ShmPool::attach(UniqueFd fd) {
@@ -111,38 +135,41 @@ Result<std::shared_ptr<ShmPool>> ShmPool::attach(UniqueFd fd) {
     auto* hdr = reinterpret_cast<ShmPoolHeader*>(base);
     std::atomic_thread_fence(std::memory_order_acquire);
 
-    if (hdr->magic != kMagic || hdr->version != kVersion ||
-        hdr->slot_count == 0 || hdr->slot_size == 0) {
+    const uint32_t sc = hdr->slot_count;
+    const uint32_t ss = hdr->slot_size;
+    const int64_t def_lease = hdr->default_lease_ns > 0 ? hdr->default_lease_ns : 5000000000LL;
+    if (hdr->magic != kMagic || hdr->version != kVersion || sc == 0 || ss == 0) {
         return Status::error(ErrorCode::kProtocolError, "invalid shm pool header");
     }
 
     const size_t expected_size =
         sizeof(ShmPoolHeader) +
-        static_cast<size_t>(hdr->slot_count) * sizeof(SlotMeta) +
-        static_cast<size_t>(hdr->slot_count) * hdr->slot_size;
+        static_cast<size_t>(sc) * sizeof(SlotMeta) +
+        static_cast<size_t>(sc) * ss;
     if (region->size() < expected_size) {
         return Status::error(ErrorCode::kProtocolError, "shm region truncated");
     }
 
     auto* metas = reinterpret_cast<SlotMeta*>(base + sizeof(ShmPoolHeader));
     auto* slab = base + sizeof(ShmPoolHeader) +
-                 static_cast<size_t>(hdr->slot_count) * sizeof(SlotMeta);
+                 static_cast<size_t>(sc) * sizeof(SlotMeta);
 
-    return std::shared_ptr<ShmPool>(new ShmPool(std::move(region), hdr, metas, slab));
+    return std::shared_ptr<ShmPool>(
+        new ShmPool(std::move(region), hdr, metas, slab, sc, ss, def_lease));
 }
 
 uint8_t* ShmPool::slot_ptr(uint32_t idx) noexcept {
-    return data_slab_ + static_cast<size_t>(idx) * header_->slot_size;
+    return data_slab_ + static_cast<size_t>(idx) * slot_size_;
 }
 
 Result<WriteLease> ShmPool::try_allocate(size_t required_len, int64_t lease_ms) {
-    if (required_len > header_->slot_size) {
+    if (required_len > slot_size_) {
         return Status::error(ErrorCode::kFrameTooLarge, "payload exceeds shm slot_size");
     }
 
-    const uint32_t count = header_->slot_count;
+    const uint32_t count = slot_count_;
     const int64_t lease_ns =
-        lease_ms > 0 ? (lease_ms * 1000000LL) : header_->default_lease_ns;
+        lease_ms > 0 ? (lease_ms * 1000000LL) : default_lease_ns_;
     const int32_t self_pid = static_cast<int32_t>(::getpid());
 
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -150,9 +177,13 @@ Result<WriteLease> ShmPool::try_allocate(size_t required_len, int64_t lease_ms) 
         for (uint32_t offset = 0; offset < count; ++offset) {
             const uint32_t idx = (start + offset) % count;
             SlotMeta& m = metas_[idx];
-            uint32_t expected = static_cast<uint32_t>(SlotState::kFree);
-            if (m.state.compare_exchange_strong(
-                    expected, static_cast<uint32_t>(SlotState::kWriting),
+            uint64_t sg = m.state_gen.load(std::memory_order_acquire);
+            if (sg_state(sg) != SlotState::kFree) {
+                continue;
+            }
+            const uint32_t gen = sg_gen(sg);
+            if (m.state_gen.compare_exchange_strong(
+                    sg, pack_sg(gen, SlotState::kWriting),
                     std::memory_order_acquire, std::memory_order_relaxed)) {
                 m.owner_pid.store(self_pid, std::memory_order_relaxed);
                 m.lease_deadline_ns.store(steady_ns() + lease_ns, std::memory_order_relaxed);
@@ -164,9 +195,9 @@ Result<WriteLease> ShmPool::try_allocate(size_t required_len, int64_t lease_ms) 
 
                 WriteLease lease;
                 lease.slot_idx = idx;
-                lease.generation = m.generation.load(std::memory_order_acquire);
+                lease.generation = gen;
                 lease.data = slot_ptr(idx);
-                lease.capacity = header_->slot_size;
+                lease.capacity = slot_size_;
                 lease.active = true;
                 return lease;
             }
@@ -183,14 +214,17 @@ Status ShmPool::commit(WriteLease& lease,
                        uint32_t actual_len,
                        uint32_t consumer_refs,
                        bool compute_crc) {
-    if (!lease.active || lease.slot_idx >= header_->slot_count) {
+    if (!lease.active || lease.slot_idx >= slot_count_) {
         return Status::error(ErrorCode::kInvalidArgument, "inactive write lease");
     }
-    if (actual_len > header_->slot_size) {
+    if (actual_len > slot_size_) {
         return Status::error(ErrorCode::kFrameTooLarge, "actual_len exceeds slot_size");
     }
     SlotMeta& m = metas_[lease.slot_idx];
-    if (m.generation.load(std::memory_order_acquire) != lease.generation) {
+    uint64_t expected_sg = pack_sg(lease.generation, SlotState::kWriting);
+    if (!m.state_gen.compare_exchange_strong(
+            expected_sg, pack_sg(lease.generation, SlotState::kCommitting),
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
         lease.active = false;
         return Status::error(ErrorCode::kLeaseExpired, "write lease was reclaimed");
     }
@@ -203,12 +237,14 @@ Status ShmPool::commit(WriteLease& lease,
         m.owner_pid.store(0, std::memory_order_relaxed);
         m.lease_deadline_ns.store(0, std::memory_order_relaxed);
         m.ref_count.store(0, std::memory_order_relaxed);
-        m.state.store(static_cast<uint32_t>(SlotState::kFree), std::memory_order_release);
+        m.state_gen.store(pack_sg(lease.generation + 1, SlotState::kFree),
+                          std::memory_order_release);
     } else {
         m.ref_count.store(consumer_refs, std::memory_order_relaxed);
-        m.lease_deadline_ns.store(steady_ns() + header_->default_lease_ns,
+        m.lease_deadline_ns.store(steady_ns() + default_lease_ns_,
                                   std::memory_order_relaxed);
-        m.state.store(static_cast<uint32_t>(SlotState::kReady), std::memory_order_release);
+        m.state_gen.store(pack_sg(lease.generation, SlotState::kReady),
+                          std::memory_order_release);
     }
 
     header_->total_commits.fetch_add(1, std::memory_order_relaxed);
@@ -217,19 +253,20 @@ Status ShmPool::commit(WriteLease& lease,
 }
 
 void ShmPool::abort_write(WriteLease& lease) {
-    if (!lease.active || lease.slot_idx >= header_->slot_count) {
+    if (!lease.active || lease.slot_idx >= slot_count_) {
         lease.active = false;
         return;
     }
     SlotMeta& m = metas_[lease.slot_idx];
-    if (m.generation.load(std::memory_order_acquire) == lease.generation) {
-        uint32_t expected = static_cast<uint32_t>(SlotState::kWriting);
-        if (m.state.compare_exchange_strong(
-                expected, static_cast<uint32_t>(SlotState::kFree),
-                std::memory_order_release, std::memory_order_relaxed)) {
-            m.owner_pid.store(0, std::memory_order_relaxed);
-            m.lease_deadline_ns.store(0, std::memory_order_relaxed);
-        }
+    uint64_t expected_sg = pack_sg(lease.generation, SlotState::kWriting);
+    if (m.state_gen.compare_exchange_strong(
+            expected_sg, pack_sg(lease.generation, SlotState::kReclaiming),
+            std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        m.owner_pid.store(0, std::memory_order_relaxed);
+        m.lease_deadline_ns.store(0, std::memory_order_relaxed);
+        m.ref_count.store(0, std::memory_order_relaxed);
+        m.state_gen.store(pack_sg(lease.generation + 1, SlotState::kFree),
+                          std::memory_order_release);
     }
     lease.active = false;
 }
@@ -237,46 +274,65 @@ void ShmPool::abort_write(WriteLease& lease) {
 Result<ReadLease> ShmPool::acquire_read(uint32_t slot_idx,
                                         uint32_t expected_gen,
                                         int64_t lease_ms) {
-    if (slot_idx >= header_->slot_count) {
+    if (slot_idx >= slot_count_) {
         return Status::error(ErrorCode::kInvalidArgument, "slot_idx out of range");
     }
     SlotMeta& m = metas_[slot_idx];
-    const uint32_t st = m.state.load(std::memory_order_acquire);
-    if (st != static_cast<uint32_t>(SlotState::kReady) &&
-        st != static_cast<uint32_t>(SlotState::kReading)) {
-        return Status::error(ErrorCode::kLeaseExpired, "slot not readable");
-    }
-    if (m.generation.load(std::memory_order_acquire) != expected_gen) {
+    uint64_t sg = m.state_gen.load(std::memory_order_acquire);
+    if (sg_gen(sg) != expected_gen) {
         return Status::error(ErrorCode::kLeaseExpired, "slot generation mismatch (ABA)");
     }
+    SlotState st = sg_state(sg);
+    if (st != SlotState::kReady && st != SlotState::kReading) {
+        return Status::error(ErrorCode::kLeaseExpired, "slot not readable");
+    }
 
-    // Transition READY -> READING if first reader, otherwise remain READING.
-    uint32_t expected_ready = static_cast<uint32_t>(SlotState::kReady);
-    m.state.compare_exchange_strong(
-        expected_ready, static_cast<uint32_t>(SlotState::kReading),
-        std::memory_order_acq_rel, std::memory_order_acquire);
-
-    if (m.generation.load(std::memory_order_acquire) != expected_gen) {
-        return Status::error(ErrorCode::kLeaseExpired, "slot generation changed during acquire");
+    if (st == SlotState::kReady) {
+        uint64_t expected_ready = pack_sg(expected_gen, SlotState::kReady);
+        m.state_gen.compare_exchange_strong(
+            expected_ready, pack_sg(expected_gen, SlotState::kReading),
+            std::memory_order_acq_rel, std::memory_order_acquire);
+        sg = m.state_gen.load(std::memory_order_acquire);
+        if (sg_gen(sg) != expected_gen ||
+            (sg_state(sg) != SlotState::kReady && sg_state(sg) != SlotState::kReading)) {
+            return Status::error(ErrorCode::kLeaseExpired, "slot generation changed during acquire");
+        }
     }
 
     const int64_t lease_ns =
-        lease_ms > 0 ? (lease_ms * 1000000LL) : header_->default_lease_ns;
+        lease_ms > 0 ? (lease_ms * 1000000LL) : default_lease_ns_;
+    if (sg_gen(m.state_gen.load(std::memory_order_acquire)) != expected_gen) {
+        return Status::error(ErrorCode::kLeaseExpired, "slot reclaimed during acquire");
+    }
     m.owner_pid.store(static_cast<int32_t>(::getpid()), std::memory_order_relaxed);
-    m.lease_deadline_ns.store(steady_ns() + lease_ns, std::memory_order_relaxed);
+    const int64_t new_deadline = steady_ns() + lease_ns;
+    int64_t cur_deadline = m.lease_deadline_ns.load(std::memory_order_relaxed);
+    while (new_deadline > cur_deadline) {
+        if (m.lease_deadline_ns.compare_exchange_weak(
+                cur_deadline, new_deadline,
+                std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+
+    const uint32_t len = m.payload_len.load(std::memory_order_acquire);
+    const uint32_t crc = m.payload_crc32.load(std::memory_order_acquire);
+    if (sg_gen(m.state_gen.load(std::memory_order_acquire)) != expected_gen) {
+        return Status::error(ErrorCode::kLeaseExpired, "slot reclaimed during acquire");
+    }
 
     ReadLease rl;
     rl.slot_idx = slot_idx;
     rl.generation = expected_gen;
     rl.data = slot_ptr(slot_idx);
-    rl.len = m.payload_len.load(std::memory_order_acquire);
-    rl.crc32 = m.payload_crc32.load(std::memory_order_acquire);
+    rl.len = len;
+    rl.crc32 = crc;
     rl.active = true;
     return rl;
 }
 
 void ShmPool::release_read(ReadLease& lease) {
-    if (!lease.active || lease.slot_idx >= header_->slot_count) {
+    if (!lease.active || lease.slot_idx >= slot_count_) {
         lease.active = false;
         return;
     }
@@ -285,51 +341,57 @@ void ShmPool::release_read(ReadLease& lease) {
 }
 
 bool ShmPool::add_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count) {
-    if (slot_idx >= header_->slot_count || count == 0) return false;
+    if (slot_idx >= slot_count_ || count == 0) return false;
     SlotMeta& m = metas_[slot_idx];
-    if (m.generation.load(std::memory_order_acquire) != expected_gen) {
-        return false;
+    uint32_t prev = m.ref_count.load(std::memory_order_acquire);
+    while (prev > 0) {
+        const uint64_t sg = m.state_gen.load(std::memory_order_acquire);
+        const SlotState st = sg_state(sg);
+        if (sg_gen(sg) != expected_gen ||
+            (st != SlotState::kReady && st != SlotState::kReading)) {
+            return false;
+        }
+        if (m.ref_count.compare_exchange_weak(
+                prev, prev + count,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
     }
-    const uint32_t st = m.state.load(std::memory_order_acquire);
-    if (st != static_cast<uint32_t>(SlotState::kReady) &&
-        st != static_cast<uint32_t>(SlotState::kReading)) {
-        return false;
-    }
-    m.ref_count.fetch_add(count, std::memory_order_acq_rel);
-    return true;
+    return false;
 }
 
 void ShmPool::drop_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count) {
-    if (slot_idx >= header_->slot_count || count == 0) return;
+    if (slot_idx >= slot_count_ || count == 0) return;
     SlotMeta& m = metas_[slot_idx];
-    if (m.generation.load(std::memory_order_acquire) != expected_gen) {
+    const uint64_t sg0 = m.state_gen.load(std::memory_order_acquire);
+    if (sg_gen(sg0) != expected_gen) {
         return;
     }
     uint32_t prev = m.ref_count.load(std::memory_order_acquire);
     while (prev > 0) {
+        if (sg_gen(m.state_gen.load(std::memory_order_acquire)) != expected_gen) {
+            return;
+        }
         const uint32_t next = (prev > count) ? (prev - count) : 0;
         if (m.ref_count.compare_exchange_weak(
                 prev, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if (next == 0) {
-                uint32_t st = m.state.load(std::memory_order_acquire);
-                if (st == static_cast<uint32_t>(SlotState::kReady) ||
-                    st == static_cast<uint32_t>(SlotState::kReading)) {
-                    if (m.state.compare_exchange_strong(
-                            st, static_cast<uint32_t>(SlotState::kReclaiming),
-                            std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                        if (m.generation.load(std::memory_order_acquire) == expected_gen) {
-                            m.generation.fetch_add(1, std::memory_order_release);
-                            m.owner_pid.store(0, std::memory_order_relaxed);
-                            m.lease_deadline_ns.store(0, std::memory_order_relaxed);
-                            m.payload_len.store(0, std::memory_order_relaxed);
-                            m.payload_crc32.store(0, std::memory_order_relaxed);
-                            m.state.store(static_cast<uint32_t>(SlotState::kFree),
+                uint64_t sg = m.state_gen.load(std::memory_order_acquire);
+                SlotState st = sg_state(sg);
+                while (sg_gen(sg) == expected_gen &&
+                       (st == SlotState::kReady || st == SlotState::kReading)) {
+                    if (m.state_gen.compare_exchange_weak(
+                            sg, pack_sg(expected_gen, SlotState::kReclaiming),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        m.owner_pid.store(0, std::memory_order_relaxed);
+                        m.lease_deadline_ns.store(0, std::memory_order_relaxed);
+                        m.payload_len.store(0, std::memory_order_relaxed);
+                        m.payload_crc32.store(0, std::memory_order_relaxed);
+                        m.state_gen.store(pack_sg(expected_gen + 1, SlotState::kFree),
                                           std::memory_order_release);
-                        } else {
-                            m.state.store(static_cast<uint32_t>(SlotState::kFree),
-                                          std::memory_order_release);
-                        }
+                        break;
                     }
+                    st = sg_state(sg);
                 }
             }
             break;
@@ -339,9 +401,11 @@ void ShmPool::drop_refs(uint32_t slot_idx, uint32_t expected_gen, uint32_t count
 
 bool ShmPool::try_reclaim_slot(uint32_t idx, int64_t now_ns, int32_t target_pid) {
     SlotMeta& m = metas_[idx];
-    uint32_t st = m.state.load(std::memory_order_acquire);
-    if (st == static_cast<uint32_t>(SlotState::kFree) ||
-        st == static_cast<uint32_t>(SlotState::kReclaiming)) {
+    uint64_t sg = m.state_gen.load(std::memory_order_acquire);
+    const SlotState st = sg_state(sg);
+    if (st == SlotState::kFree ||
+        st == SlotState::kReclaiming ||
+        st == SlotState::kCommitting) {
         return false;
     }
 
@@ -361,19 +425,19 @@ bool ShmPool::try_reclaim_slot(uint32_t idx, int64_t now_ns, int32_t target_pid)
         return false;
     }
 
-    if (!m.state.compare_exchange_strong(
-            st, static_cast<uint32_t>(SlotState::kReclaiming),
+    const uint32_t gen = sg_gen(sg);
+    if (!m.state_gen.compare_exchange_strong(
+            sg, pack_sg(gen, SlotState::kReclaiming),
             std::memory_order_acq_rel, std::memory_order_relaxed)) {
         return false;
     }
 
-    m.generation.fetch_add(1, std::memory_order_release);
     m.owner_pid.store(0, std::memory_order_relaxed);
     m.lease_deadline_ns.store(0, std::memory_order_relaxed);
     m.ref_count.store(0, std::memory_order_relaxed);
     m.payload_len.store(0, std::memory_order_relaxed);
     m.payload_crc32.store(0, std::memory_order_relaxed);
-    m.state.store(static_cast<uint32_t>(SlotState::kFree), std::memory_order_release);
+    m.state_gen.store(pack_sg(gen + 1, SlotState::kFree), std::memory_order_release);
 
     header_->total_reclaimed.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -384,7 +448,7 @@ size_t ShmPool::reclaim_orphans(int64_t now_ns) {
         now_ns = steady_ns();
     }
     size_t count = 0;
-    for (uint32_t i = 0; i < header_->slot_count; ++i) {
+    for (uint32_t i = 0; i < slot_count_; ++i) {
         if (try_reclaim_slot(i, now_ns, 0)) {
             ++count;
         }
@@ -396,7 +460,7 @@ size_t ShmPool::reclaim_pid(int32_t pid) {
     if (pid <= 0) return 0;
     const int64_t now_ns = steady_ns();
     size_t count = 0;
-    for (uint32_t i = 0; i < header_->slot_count; ++i) {
+    for (uint32_t i = 0; i < slot_count_; ++i) {
         if (try_reclaim_slot(i, now_ns, pid)) {
             ++count;
         }
@@ -406,9 +470,9 @@ size_t ShmPool::reclaim_pid(int32_t pid) {
 
 size_t ShmPool::count_free_slots() const noexcept {
     size_t free_count = 0;
-    for (uint32_t i = 0; i < header_->slot_count; ++i) {
-        if (metas_[i].state.load(std::memory_order_acquire) ==
-            static_cast<uint32_t>(SlotState::kFree)) {
+    for (uint32_t i = 0; i < slot_count_; ++i) {
+        if (sg_state(metas_[i].state_gen.load(std::memory_order_acquire)) ==
+            SlotState::kFree) {
             ++free_count;
         }
     }
