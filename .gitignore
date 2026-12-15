@@ -9,3 +9,5 @@ cmake-build-*/
 .DS_Store
 .vscode/
 .idea/
+.agenthub_personal/
+outputs/
