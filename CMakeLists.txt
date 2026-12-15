@@ -93,6 +93,31 @@ target_link_libraries(edge_shm PUBLIC
     rt
 )
 
+# ---- Broker & Client library (libedge_broker) ----
+add_library(edge_broker STATIC
+    src/broker/topic_router.cpp
+    src/broker/metrics.cpp
+    src/broker/broker.cpp
+    src/broker/client.cpp
+)
+target_include_directories(edge_broker PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(edge_broker PUBLIC
+    edge_reactor
+    edge_shm
+)
+
+# ---- Executables ----
+add_executable(edge-ipc-broker apps/edge_ipc_broker_main.cpp)
+target_link_libraries(edge-ipc-broker PRIVATE edge_broker)
+
+add_executable(edge-ipc-ctl apps/edge_ipc_ctl_main.cpp)
+target_link_libraries(edge-ipc-ctl PRIVATE edge_broker)
+
+add_executable(demo_pipeline apps/demo_pipeline.cpp)
+target_link_libraries(demo_pipeline PRIVATE edge_broker)
+
 if(EDGE_IPC_BUILD_TESTS)
     enable_testing()
 
@@ -115,4 +140,9 @@ if(EDGE_IPC_BUILD_TESTS)
     target_link_libraries(test_shm_multiprocess PRIVATE edge_shm edge_reactor)
     add_test(NAME test_shm_multiprocess COMMAND test_shm_multiprocess)
     set_tests_properties(test_shm_multiprocess PROPERTIES LABELS "multiprocess")
+
+    add_executable(test_broker tests/test_broker.cpp)
+    target_link_libraries(test_broker PRIVATE edge_broker)
+    add_test(NAME test_broker COMMAND test_broker)
+    set_tests_properties(test_broker PROPERTIES LABELS "unit;tsan_safe")
 endif()
